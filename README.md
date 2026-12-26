@@ -18,6 +18,7 @@ folder-lift [--dedupe] <root-folder-path> <target-folder-names...>
 - `<root-folder-path>` is scanned recursively; the root folder itself is never collapsed.
 - `<target-folder-names...>` lists folder names to collapse by moving their contents up one level. At least one name is required.
 - `--dedupe` also collapses folders whose name matches an ancestor folder within the scan root.
+- `--ignore-case` (`-i`) matches target names, `--dedupe` ancestor names, and `--exclude` patterns case-insensitively.
 - `--dry-run` (`-n`) prints planned moves without modifying the filesystem.
 - `--max-depth N` limits scanning relative to the root (0 means unlimited).
 - `--exclude PATTERN` skips entries whose name matches the glob pattern (repeatable). Direct entries matching an exclude stay inside a collapsed folder.

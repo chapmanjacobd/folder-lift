@@ -395,3 +395,93 @@ func TestRun_FlagsWired(t *testing.T) {
 		t.Errorf("expected --exclude vendor to leave vendor untouched: %v", err)
 	}
 }
+
+func TestCollapseLayers_IgnoreCase(t *testing.T) {
+	t.Run("case-sensitive by default", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		root := filepath.Join(tmpDir, "root")
+		writeTestFile(t, filepath.Join(root, "Drop", "file.txt"), "data")
+
+		if err := collapseLayers(MoveArgs{
+			Root:    root,
+			Targets: map[string]bool{"drop": true},
+		}); err != nil {
+			t.Fatalf("collapseLayers failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "Drop", "file.txt")); err != nil {
+			t.Errorf("expected Drop to remain untouched by default: %v", err)
+		}
+	})
+
+	t.Run("target names match regardless of case", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		root := filepath.Join(tmpDir, "root")
+		writeTestFile(t, filepath.Join(root, "Drop", "file.txt"), "data")
+
+		if err := collapseLayers(MoveArgs{
+			Root:       root,
+			Targets:    map[string]bool{"drop": true},
+			IgnoreCase: true,
+		}); err != nil {
+			t.Fatalf("collapseLayers failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "file.txt")); err != nil {
+			t.Errorf("expected Drop to be collapsed case-insensitively: %v", err)
+		}
+	})
+
+	t.Run("dedupe matches ancestor names regardless of case", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		root := filepath.Join(tmpDir, "root")
+		writeTestFile(t, filepath.Join(root, "App", "app", "file.txt"), "data")
+
+		if err := collapseLayers(MoveArgs{
+			Root:       root,
+			Targets:    map[string]bool{"unused": true},
+			Dedupe:     true,
+			IgnoreCase: true,
+		}); err != nil {
+			t.Fatalf("collapseLayers failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "App", "file.txt")); err != nil {
+			t.Errorf("expected App/app to be deduplicated case-insensitively: %v", err)
+		}
+	})
+
+	t.Run("exclude patterns match regardless of case", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		root := filepath.Join(tmpDir, "root")
+		writeTestFile(t, filepath.Join(root, "Vendor", "drop", "kept.txt"), "kept")
+		writeTestFile(t, filepath.Join(root, "src", "drop", "lifted.txt"), "lifted")
+
+		if err := collapseLayers(MoveArgs{
+			Root:       root,
+			Targets:    map[string]bool{"drop": true},
+			Exclude:    []string{"vendor"},
+			IgnoreCase: true,
+		}); err != nil {
+			t.Fatalf("collapseLayers failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "Vendor", "drop", "kept.txt")); err != nil {
+			t.Errorf("expected Vendor to be excluded case-insensitively: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "src", "lifted.txt")); err != nil {
+			t.Errorf("expected src/drop to be collapsed: %v", err)
+		}
+	})
+}
+
+func TestRun_IgnoreCaseFlag(t *testing.T) {
+	tmpDir := t.TempDir()
+	root := filepath.Join(tmpDir, "root")
+	writeTestFile(t, filepath.Join(root, "Drop", "file.txt"), "data")
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--ignore-case", root, "drop"}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want %d (stderr: %s)", code, exitOK, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "file.txt")); err != nil {
+		t.Errorf("expected --ignore-case to collapse Drop: %v", err)
+	}
+}

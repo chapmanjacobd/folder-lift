@@ -23,6 +23,7 @@ type CLI struct {
 	Root              string   `arg:"" help:"Root directory to scan." type:"existingdir"`
 	Targets           []string `arg:"" help:"Folder names to match and collapse."`
 	Dedupe            bool     `help:"Remove any parent folders with the same name for each given path."`
+	IgnoreCase        bool     `help:"Match target names, dedupe names, and exclude patterns case-insensitively." short:"i" aliases:"case-insensitive"`
 	MaxDepth          int      `help:"Maximum directory depth to scan relative to root (0 = unlimited)." default:"0"`
 	Exclude           []string `help:"Glob patterns for entry names to skip (repeatable)."`
 	NoDefaultExcludes bool     `help:"Disable default excludes (.git, .hg, .svn)."`
@@ -34,6 +35,7 @@ type MoveArgs struct {
 	Root              string
 	Targets           map[string]bool
 	Dedupe            bool
+	IgnoreCase        bool
 	MaxDepth          int
 	Exclude           []string
 	NoDefaultExcludes bool
@@ -96,6 +98,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		Root:              filepath.Clean(cli.Root),
 		Targets:           targetMap,
 		Dedupe:            cli.Dedupe,
+		IgnoreCase:        cli.IgnoreCase,
 		MaxDepth:          cli.MaxDepth,
 		Exclude:           cli.Exclude,
 		NoDefaultExcludes: cli.NoDefaultExcludes,
@@ -166,21 +169,21 @@ func collapseLayersStats(args MoveArgs) (Stats, error) {
 		}
 
 		// If the current directory itself matches a target (and isn't the root), collapse it
-		isTarget := args.Targets[filepath.Base(current.logical)]
+		isTarget := matchesTarget(filepath.Base(current.logical), args.Targets, args.IgnoreCase)
 		if args.Dedupe && !isTarget {
 			absDir, err := filepath.Abs(current.logical)
 			if err != nil {
 				return stats, err
 			}
-			isTarget = hasDuplicateNameInPath(absDir, absRoot)
+			isTarget = hasDuplicateNameInPath(absDir, absRoot, args.IgnoreCase)
 		}
 
 		if current.logical != args.Root && isTarget {
 			var lifted []dirTask
 			if args.DryRun {
-				lifted, err = dryRunLift(current, excludes, out, &stats)
+				lifted, err = dryRunLift(current, excludes, args.IgnoreCase, out, &stats)
 			} else {
-				lifted, err = liftDirectoryContents(current, excludes, args.KeepEmpty, out, &stats)
+				lifted, err = liftDirectoryContents(current, excludes, args.IgnoreCase, args.KeepEmpty, out, &stats)
 			}
 			if err != nil {
 				return stats, err
@@ -203,7 +206,7 @@ func collapseLayersStats(args MoveArgs) (Stats, error) {
 		}
 
 		for _, entry := range entries {
-			if !entry.IsDir() || isExcluded(entry.Name(), excludes) {
+			if !entry.IsDir() || isExcluded(entry.Name(), excludes, args.IgnoreCase) {
 				continue
 			}
 			next := dirTask{
@@ -223,7 +226,7 @@ func collapseLayersStats(args MoveArgs) (Stats, error) {
 	return stats, nil
 }
 
-func liftDirectoryContents(current dirTask, excludes []string, keepEmpty bool, out io.Writer, stats *Stats) ([]dirTask, error) {
+func liftDirectoryContents(current dirTask, excludes []string, ignoreCase, keepEmpty bool, out io.Writer, stats *Stats) ([]dirTask, error) {
 	parentLogical := filepath.Dir(current.logical)
 	parentPhysical := filepath.Dir(current.physical)
 
@@ -238,7 +241,7 @@ func liftDirectoryContents(current dirTask, excludes []string, keepEmpty bool, o
 	var lifted []dirTask
 	for _, entry := range entries {
 		name := entry.Name()
-		if isExcluded(name, excludes) {
+		if isExcluded(name, excludes, ignoreCase) {
 			continue
 		}
 
@@ -299,7 +302,7 @@ func liftDirectoryContents(current dirTask, excludes []string, keepEmpty bool, o
 	return lifted, nil
 }
 
-func dryRunLift(current dirTask, excludes []string, out io.Writer, stats *Stats) ([]dirTask, error) {
+func dryRunLift(current dirTask, excludes []string, ignoreCase bool, out io.Writer, stats *Stats) ([]dirTask, error) {
 	parentLogical := filepath.Dir(current.logical)
 	parentPhysical := filepath.Dir(current.physical)
 
@@ -313,7 +316,7 @@ func dryRunLift(current dirTask, excludes []string, out io.Writer, stats *Stats)
 	var lifted []dirTask
 	for _, entry := range entries {
 		name := entry.Name()
-		if isExcluded(name, excludes) {
+		if isExcluded(name, excludes, ignoreCase) {
 			continue
 		}
 
@@ -372,23 +375,45 @@ func effectiveExcludes(args MoveArgs) []string {
 	return excludes
 }
 
-func isExcluded(name string, patterns []string) bool {
-	for _, pattern := range patterns {
-		if matched, err := filepath.Match(pattern, name); err == nil && matched {
+func matchesTarget(name string, targets map[string]bool, ignoreCase bool) bool {
+	if targets[name] {
+		return true
+	}
+	if !ignoreCase {
+		return false
+	}
+	for target := range targets {
+		if strings.EqualFold(name, target) {
 			return true
 		}
 	}
 	return false
 }
 
-func hasDuplicateNameInPath(p, root string) bool {
+func isExcluded(name string, patterns []string, ignoreCase bool) bool {
+	for _, pattern := range patterns {
+		matchName := name
+		matchPattern := pattern
+		if ignoreCase {
+			matchName = strings.ToLower(name)
+			matchPattern = strings.ToLower(pattern)
+		}
+		if matched, err := filepath.Match(matchPattern, matchName); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDuplicateNameInPath(p, root string, ignoreCase bool) bool {
 	base := filepath.Base(p)
 	if base == string(filepath.Separator) || base == "." || base == ".." {
 		return false
 	}
 	dir := filepath.Dir(p)
 	for {
-		if filepath.Base(dir) == base {
+		dirBase := filepath.Base(dir)
+		if dirBase == base || (ignoreCase && strings.EqualFold(dirBase, base)) {
 			return true
 		}
 		if dir == root {
