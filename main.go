@@ -2,28 +2,90 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/alecthomas/kong"
 	"github.com/chapmanjacobd/merge"
 )
 
+const (
+	exitOK    = 0
+	exitError = 1
+	exitUsage = 2
+)
+
+var defaultExcludes = []string{".git", ".hg", ".svn"}
+
 type CLI struct {
-	Root    string   `arg:"" help:"Root directory to scan." type:"existingdir"`
-	Targets []string `arg:"" help:"Folder names to match and collapse."`
-	Dedupe  bool     `help:"Remove any parent folders with the same name for each given path."`
+	Root              string   `arg:"" help:"Root directory to scan." type:"existingdir"`
+	Targets           []string `arg:"" help:"Folder names to match and collapse."`
+	Dedupe            bool     `help:"Remove any parent folders with the same name for each given path."`
+	MaxDepth          int      `help:"Maximum directory depth to scan relative to root (0 = unlimited)." default:"0"`
+	Exclude           []string `help:"Glob patterns for entry names to skip (repeatable)."`
+	NoDefaultExcludes bool     `help:"Disable default excludes (.git, .hg, .svn)."`
+	KeepEmpty         bool     `help:"Keep target folders that become empty after lifting."`
+	DryRun            bool     `help:"Show planned moves without modifying the filesystem." short:"n"`
 }
 
 type MoveArgs struct {
-	Root    string
-	Targets map[string]bool
-	Dedupe  bool
+	Root              string
+	Targets           map[string]bool
+	Dedupe            bool
+	MaxDepth          int
+	Exclude           []string
+	NoDefaultExcludes bool
+	KeepEmpty         bool
+	DryRun            bool
+	Out               io.Writer
+}
+
+type Stats struct {
+	LiftedFolders int
+	MovedEntries  int
+	Conflicts     int
+}
+
+func (s Stats) Summary(dryRun bool) string {
+	if dryRun {
+		return fmt.Sprintf("Dry run: would lift %s, move %s, resolve %s.",
+			plural(s.LiftedFolders, "folder", "folders"),
+			plural(s.MovedEntries, "entry", "entries"),
+			plural(s.Conflicts, "conflict", "conflicts"),
+		)
+	}
+	return fmt.Sprintf("Lifted %s, moved %s, resolved %s.",
+		plural(s.LiftedFolders, "folder", "folders"),
+		plural(s.MovedEntries, "entry", "entries"),
+		plural(s.Conflicts, "conflict", "conflicts"),
+	)
+}
+
+func plural(n int, singular, pluralForm string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, singular)
+	}
+	return fmt.Sprintf("%d %s", n, pluralForm)
 }
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(argv []string, stdout, stderr io.Writer) int {
 	var cli CLI
-	kong.Parse(&cli)
+	parser, err := kong.New(&cli, kong.Name("folder-lift"))
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return exitError
+	}
+
+	if _, err := parser.Parse(argv); err != nil {
+		fmt.Fprintf(stderr, "%s\n", strings.TrimSpace(err.Error()))
+		return exitUsage
+	}
 
 	targetMap := make(map[string]bool)
 	for _, target := range cli.Targets {
@@ -31,123 +93,292 @@ func main() {
 	}
 
 	args := MoveArgs{
-		Root:    filepath.Clean(cli.Root),
-		Targets: targetMap,
-		Dedupe:  cli.Dedupe,
+		Root:              filepath.Clean(cli.Root),
+		Targets:           targetMap,
+		Dedupe:            cli.Dedupe,
+		MaxDepth:          cli.MaxDepth,
+		Exclude:           cli.Exclude,
+		NoDefaultExcludes: cli.NoDefaultExcludes,
+		KeepEmpty:         cli.KeepEmpty,
+		DryRun:            cli.DryRun,
+		Out:               stdout,
 	}
 
-	if err := collapseLayers(args); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+	stats, err := collapseLayersStats(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return exitError
 	}
+
+	fmt.Fprintln(stdout, stats.Summary(args.DryRun))
+	return exitOK
+}
+
+type dirTask struct {
+	logical  string
+	physical string
+	depth    int
 }
 
 func collapseLayers(args MoveArgs) error {
-	absRoot, err := filepath.Abs(args.Root)
-	if err != nil {
-		return err
+	_, err := collapseLayersStats(args)
+	return err
+}
+
+func collapseLayersStats(args MoveArgs) (Stats, error) {
+	if args.MaxDepth < 0 {
+		return Stats{}, fmt.Errorf("max depth must be >= 0, got %d", args.MaxDepth)
 	}
 
-	queue := []string{args.Root}
+	excludes := effectiveExcludes(args)
+	for _, pattern := range excludes {
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			return Stats{}, fmt.Errorf("invalid exclude pattern %q: %w", pattern, err)
+		}
+	}
+
+	out := args.Out
+	if out == nil {
+		out = os.Stdout
+	}
+
+	absRoot, err := filepath.Abs(args.Root)
+	if err != nil {
+		return Stats{}, err
+	}
+
+	var stats Stats
+	queue := []dirTask{{logical: args.Root, physical: args.Root, depth: 0}}
 	queued := map[string]bool{args.Root: true}
 
 	for len(queue) > 0 {
-		currentDir := queue[0]
+		current := queue[0]
 		queue = queue[1:]
-		delete(queued, currentDir)
+		delete(queued, current.logical)
 
-		if info, err := os.Stat(currentDir); err != nil {
+		if info, err := os.Stat(current.physical); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return err
+			return stats, err
 		} else if !info.IsDir() {
 			continue
 		}
 
 		// If the current directory itself matches a target (and isn't the root), collapse it
-		isTarget := args.Targets[filepath.Base(currentDir)]
+		isTarget := args.Targets[filepath.Base(current.logical)]
 		if args.Dedupe && !isTarget {
-			absDir, err := filepath.Abs(currentDir)
+			absDir, err := filepath.Abs(current.logical)
 			if err != nil {
-				return err
+				return stats, err
 			}
 			isTarget = hasDuplicateNameInPath(absDir, absRoot)
 		}
 
-		if currentDir != args.Root && isTarget {
-			newPaths, err := liftDirectoryContents(currentDir)
+		if current.logical != args.Root && isTarget {
+			var lifted []dirTask
+			if args.DryRun {
+				lifted, err = dryRunLift(current, excludes, out, &stats)
+			} else {
+				lifted, err = liftDirectoryContents(current, excludes, args.KeepEmpty, out, &stats)
+			}
 			if err != nil {
-				return err
+				return stats, err
 			}
 			// Re-evaluate lifted directories at their new locations.
-			front := make([]string, 0, len(newPaths))
-			for _, p := range newPaths {
-				if !queued[p] {
-					queued[p] = true
-					front = append(front, p)
+			front := make([]dirTask, 0, len(lifted))
+			for _, task := range lifted {
+				if !queued[task.logical] {
+					queued[task.logical] = true
+					front = append(front, task)
 				}
 			}
 			queue = append(front, queue...)
 			continue
 		}
 
-		entries, err := os.ReadDir(currentDir)
+		entries, err := os.ReadDir(current.physical)
 		if err != nil {
-			return err
+			return stats, err
 		}
 
 		for _, entry := range entries {
-			if entry.IsDir() {
-				child := filepath.Join(currentDir, entry.Name())
-				if !queued[child] {
-					queued[child] = true
-					queue = append(queue, child)
-				}
+			if !entry.IsDir() || isExcluded(entry.Name(), excludes) {
+				continue
+			}
+			next := dirTask{
+				logical:  filepath.Join(current.logical, entry.Name()),
+				physical: filepath.Join(current.physical, entry.Name()),
+				depth:    current.depth + 1,
+			}
+			if args.MaxDepth > 0 && next.depth > args.MaxDepth {
+				continue
+			}
+			if !queued[next.logical] {
+				queued[next.logical] = true
+				queue = append(queue, next)
 			}
 		}
 	}
-	return nil
+	return stats, nil
 }
 
-func liftDirectoryContents(targetDir string) ([]string, error) {
-	parentDir := filepath.Dir(targetDir)
+func liftDirectoryContents(current dirTask, excludes []string, keepEmpty bool, out io.Writer, stats *Stats) ([]dirTask, error) {
+	parentLogical := filepath.Dir(current.logical)
+	parentPhysical := filepath.Dir(current.physical)
 
-	entries, err := os.ReadDir(targetDir)
+	entries, err := os.ReadDir(current.physical)
+	if err != nil {
+		return nil, err
+	}
+	entries = symlinksFirst(entries)
+
+	stats.LiftedFolders++
+
+	var lifted []dirTask
+	for _, entry := range entries {
+		name := entry.Name()
+		if isExcluded(name, excludes) {
+			continue
+		}
+
+		srcPhysical := filepath.Join(current.physical, name)
+		destLogical := filepath.Join(parentLogical, name)
+		destPhysical := filepath.Join(parentPhysical, name)
+
+		fmt.Fprintf(out, "%s\n--> %s\n\n", filepath.Join(current.logical, name), destLogical)
+
+		if destPhysical != current.physical {
+			if _, err := os.Lstat(destPhysical); err == nil {
+				stats.Conflicts++
+			} else if !os.IsNotExist(err) {
+				return nil, err
+			}
+		}
+
+		cli := &merge.CLI{
+			Sources:        []string{srcPhysical},
+			Destination:    parentPhysical,
+			FileOverFile:   "delete-src-hash rename-dest",
+			FileOverFolder: "merge",
+			FolderOverFile: "merge",
+			Parent:         entry.IsDir(),
+		}
+		if err := merge.Run(cli); err != nil {
+			return nil, err
+		}
+
+		if _, err := os.Lstat(srcPhysical); err == nil {
+			return nil, fmt.Errorf("failed to lift %s: entry still exists", srcPhysical)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+
+		stats.MovedEntries++
+		if entry.IsDir() {
+			lifted = append(lifted, dirTask{
+				logical:  destLogical,
+				physical: destPhysical,
+				depth:    current.depth,
+			})
+		}
+	}
+
+	if !keepEmpty {
+		remaining, err := os.ReadDir(current.physical)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if len(remaining) == 0 {
+			if err := os.Remove(current.physical); err != nil && !os.IsNotExist(err) {
+				return nil, err
+			}
+		}
+	}
+
+	return lifted, nil
+}
+
+func dryRunLift(current dirTask, excludes []string, out io.Writer, stats *Stats) ([]dirTask, error) {
+	parentLogical := filepath.Dir(current.logical)
+	parentPhysical := filepath.Dir(current.physical)
+
+	entries, err := os.ReadDir(current.physical)
 	if err != nil {
 		return nil, err
 	}
 
-	var newPaths []string
+	stats.LiftedFolders++
+
+	var lifted []dirTask
 	for _, entry := range entries {
-		dest := filepath.Join(parentDir, entry.Name())
-		fmt.Printf("%s\n--> %s\n\n", filepath.Join(targetDir, entry.Name()), dest)
+		name := entry.Name()
+		if isExcluded(name, excludes) {
+			continue
+		}
+
+		destLogical := filepath.Join(parentLogical, name)
+		destPhysical := filepath.Join(parentPhysical, name)
+		fmt.Fprintf(out, "%s\n--> %s\n\n", filepath.Join(current.logical, name), destLogical)
+
+		if destPhysical != current.physical {
+			if _, err := os.Lstat(destPhysical); err == nil {
+				stats.Conflicts++
+			} else if !os.IsNotExist(err) {
+				return nil, err
+			}
+		}
+
+		stats.MovedEntries++
 		if entry.IsDir() {
-			newPaths = append(newPaths, dest)
+			lifted = append(lifted, dirTask{
+				logical:  destLogical,
+				physical: filepath.Join(current.physical, name),
+				depth:    current.depth,
+			})
 		}
 	}
 
-	cli := &merge.CLI{
-		Sources:        []string{targetDir},
-		Destination:    parentDir,
-		FileOverFile:   "delete-src-hash rename-dest",
-		FileOverFolder: "merge",
-		FolderOverFile: "merge",
-	}
-	if err := merge.Run(cli); err != nil {
-		return nil, err
-	}
+	return lifted, nil
+}
 
+// symlinksFirst moves symlink entries to the front so relative symlinks are
+// moved while their targets still exist in the source directory.
+func symlinksFirst(entries []os.DirEntry) []os.DirEntry {
+	ordered := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
-		entryPath := filepath.Join(targetDir, entry.Name())
-		if _, err := os.Lstat(entryPath); err == nil {
-			return nil, fmt.Errorf("failed to lift %s: entry still exists", entryPath)
-		} else if !os.IsNotExist(err) {
-			return nil, err
+		if entry.Type()&os.ModeSymlink != 0 {
+			ordered = append(ordered, entry)
 		}
 	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink == 0 {
+			ordered = append(ordered, entry)
+		}
+	}
+	return ordered
+}
 
-	return newPaths, nil
+func effectiveExcludes(args MoveArgs) []string {
+	capacity := len(args.Exclude)
+	if !args.NoDefaultExcludes {
+		capacity += len(defaultExcludes)
+	}
+	excludes := make([]string, 0, capacity)
+	if !args.NoDefaultExcludes {
+		excludes = append(excludes, defaultExcludes...)
+	}
+	excludes = append(excludes, args.Exclude...)
+	return excludes
+}
+
+func isExcluded(name string, patterns []string) bool {
+	for _, pattern := range patterns {
+		if matched, err := filepath.Match(pattern, name); err == nil && matched {
+			return true
+		}
+	}
+	return false
 }
 
 func hasDuplicateNameInPath(p, root string) bool {
