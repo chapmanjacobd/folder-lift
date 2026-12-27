@@ -241,6 +241,8 @@ func liftDirectoryContents(current dirTask, args MoveArgs, excludes []string, ab
 // destination parent. When dedupe is enabled, an entry whose destination would
 // duplicate an ancestor is collapsed directly into that destination parent
 // instead of first creating a duplicate folder and collapsing it afterwards.
+// Directory entries that themselves match a target are also collapsed directly
+// so nested same-name targets are not moved into their own parent directory.
 func collapseDirectory(srcLogical, srcPhysical, destParentLogical, destParentPhysical string, depth int, removeSelf bool, args MoveArgs, excludes []string, absRoot string, out io.Writer, stats *Stats) ([]dirTask, error) {
 	entries, err := os.ReadDir(srcPhysical)
 	if err != nil {
@@ -264,12 +266,17 @@ func collapseDirectory(srcLogical, srcPhysical, destParentLogical, destParentPhy
 		destLogical := filepath.Join(destParentLogical, name)
 		destPhysical := filepath.Join(destParentPhysical, name)
 
-		if args.Dedupe && entry.IsDir() && duplicatesAncestor(destLogical, absRoot, args.IgnoreCase) {
+		if entry.IsDir() && (matchesTarget(name, args.Targets, args.IgnoreCase) ||
+			(args.Dedupe && duplicatesAncestor(destLogical, absRoot, args.IgnoreCase))) {
 			hasExcluded, err := hasExcludedDirectEntry(srcEntryPhysical, excludes, args.IgnoreCase)
 			if err != nil {
 				return nil, err
 			}
-			if !args.KeepEmpty && !hasExcluded {
+			// KeepEmpty preserves resolved destination folders rather than
+			// eliding them. A same-name child resolves to the current target
+			// folder itself, which the caller preserves.
+			preserveDestination := args.KeepEmpty && !removeSelf && destLogical != srcLogical
+			if !hasExcluded && !preserveDestination {
 				nested, err := collapseDirectory(srcEntryLogical, srcEntryPhysical, destParentLogical, destParentPhysical, depth, true, args, excludes, absRoot, out, stats)
 				if err != nil {
 					return nil, err

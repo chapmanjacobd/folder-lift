@@ -242,8 +242,8 @@ func TestCollapseLayers_DryRun(t *testing.T) {
 	if stats.LiftedFolders != 2 {
 		t.Errorf("lifted folders = %d, want 2", stats.LiftedFolders)
 	}
-	if stats.MovedEntries != 4 {
-		t.Errorf("moved entries = %d, want 4", stats.MovedEntries)
+	if stats.MovedEntries != 3 {
+		t.Errorf("moved entries = %d, want 3", stats.MovedEntries)
 	}
 	if stats.Conflicts != 1 {
 		t.Errorf("conflicts = %d, want 1", stats.Conflicts)
@@ -252,7 +252,7 @@ func TestCollapseLayers_DryRun(t *testing.T) {
 	for _, want := range []string{
 		filepath.Join(root, "drop", "a.txt") + "\n--> " + filepath.Join(root, "a.txt"),
 		filepath.Join(root, "drop", "sub") + "\n--> " + filepath.Join(root, "sub"),
-		filepath.Join(root, "drop", "deep.txt") + "\n--> " + filepath.Join(root, "deep.txt"),
+		filepath.Join(root, "drop", "drop", "deep.txt") + "\n--> " + filepath.Join(root, "deep.txt"),
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output missing %q:\n%s", want, out.String())
@@ -597,6 +597,56 @@ func TestCollapseLayers_DedupePreservesNestedExcludedEntries(t *testing.T) {
 				if _, err := os.Lstat(full); !os.IsNotExist(err) {
 					t.Errorf("expected %s to be absent", full)
 				}
+			}
+		})
+	}
+}
+
+func TestCollapseLayers_RepeatedSameNameTarget(t *testing.T) {
+	tests := []struct {
+		name            string
+		keepEmpty       bool
+		wantOuterTarget bool
+	}{
+		{name: "default removes collapsed targets", keepEmpty: false, wantOuterTarget: false},
+		{name: "keep-empty preserves outermost target", keepEmpty: true, wantOuterTarget: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			root := filepath.Join(tmpDir, "root")
+			writeTestFile(t, filepath.Join(root, "sub", "sub", "sub", "file.txt"), "data")
+
+			if err := collapseLayers(MoveArgs{
+				Root:      root,
+				Targets:   map[string]bool{"sub": true},
+				KeepEmpty: tt.keepEmpty,
+			}); err != nil {
+				t.Fatalf("collapseLayers failed: %v", err)
+			}
+
+			got, err := os.ReadFile(filepath.Join(root, "file.txt"))
+			if err != nil {
+				t.Errorf("expected file to be lifted to root: %v", err)
+			} else if string(got) != "data" {
+				t.Errorf("file content = %q, want %q", string(got), "data")
+			}
+			for _, absent := range []string{
+				filepath.Join(root, "sub", "sub"),
+				filepath.Join(root, "sub", "sub", "sub"),
+			} {
+				if _, err := os.Lstat(absent); !os.IsNotExist(err) {
+					t.Errorf("expected %s to be absent", absent)
+				}
+			}
+			info, err := os.Stat(filepath.Join(root, "sub"))
+			if tt.wantOuterTarget {
+				if err != nil || !info.IsDir() {
+					t.Errorf("expected outer target directory to be kept, got err=%v", err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Errorf("expected outer target directory to be absent")
 			}
 		})
 	}
