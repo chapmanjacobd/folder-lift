@@ -652,6 +652,36 @@ func TestCollapseLayers_RepeatedSameNameTarget(t *testing.T) {
 	}
 }
 
+func TestCollapseLayers_RepeatedSameNameTarget_IgnoreCaseKeepEmpty(t *testing.T) {
+	tmpDir := t.TempDir()
+	root := filepath.Join(tmpDir, "root")
+	writeTestFile(t, filepath.Join(root, "Drop", "drop", "file.txt"), "data")
+
+	if err := collapseLayers(MoveArgs{
+		Root:       root,
+		Targets:    map[string]bool{"drop": true},
+		IgnoreCase: true,
+		KeepEmpty:  true,
+	}); err != nil {
+		t.Fatalf("collapseLayers failed: %v", err)
+	}
+
+	if got, err := os.ReadFile(filepath.Join(root, "file.txt")); err != nil || string(got) != "data" {
+		t.Errorf("expected file to be lifted to root: %q (%v)", got, err)
+	}
+
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("failed to read root: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("root entries = %d, want 2: %v", len(entries), entries)
+	}
+	if entries[0].Name() != "Drop" || entries[1].Name() != "file.txt" {
+		t.Errorf("root entries = [%s, %s], want [Drop, file.txt]", entries[0].Name(), entries[1].Name())
+	}
+}
+
 func TestCollapseLayers_DedupeKeepEmptyPreservesResolvedFolder(t *testing.T) {
 	tmpDir := t.TempDir()
 	root := filepath.Join(tmpDir, "root")

@@ -275,7 +275,11 @@ func collapseDirectory(srcLogical, srcPhysical, destParentLogical, destParentPhy
 			// KeepEmpty preserves resolved destination folders rather than
 			// eliding them. A same-name child resolves to the current target
 			// folder itself, which the caller preserves.
-			preserveDestination := args.KeepEmpty && !removeSelf && destLogical != srcLogical
+			sameLogicalPath := destLogical == srcLogical
+			if args.IgnoreCase {
+				sameLogicalPath = strings.EqualFold(destLogical, srcLogical)
+			}
+			preserveDestination := args.KeepEmpty && !removeSelf && !sameLogicalPath
 			if !hasExcluded && !preserveDestination {
 				nested, err := collapseDirectory(srcEntryLogical, srcEntryPhysical, destParentLogical, destParentPhysical, depth, true, args, excludes, absRoot, out, stats)
 				if err != nil {
