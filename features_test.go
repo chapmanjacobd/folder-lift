@@ -396,6 +396,133 @@ func TestRun_FlagsWired(t *testing.T) {
 	}
 }
 
+func TestCollapseLayers_DedupeResolvesLiftedDestinationRecursively(t *testing.T) {
+	tests := []struct {
+		name   string
+		dryRun bool
+	}{
+		{name: "real run", dryRun: false},
+		{name: "dry run", dryRun: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			root := filepath.Join(tmpDir, "mnt", "d1", "check")
+			sourceFile := filepath.Join(root, "d1", "check", "file.txt")
+			writeTestFile(t, sourceFile, "data")
+
+			var out bytes.Buffer
+			stats, err := collapseLayersStats(MoveArgs{
+				Root:    root,
+				Targets: map[string]bool{"check": true, "d1": true},
+				Dedupe:  true,
+				DryRun:  tt.dryRun,
+				Out:     &out,
+			})
+			if err != nil {
+				t.Fatalf("collapseLayersStats failed: %v", err)
+			}
+
+			if stats.LiftedFolders != 2 {
+				t.Errorf("lifted folders = %d, want 2", stats.LiftedFolders)
+			}
+			if stats.MovedEntries != 1 {
+				t.Errorf("moved entries = %d, want 1", stats.MovedEntries)
+			}
+
+			wantMove := sourceFile + "\n--> " + filepath.Join(root, "file.txt")
+			if !strings.Contains(out.String(), wantMove) {
+				t.Errorf("output missing direct lift %q:\n%s", wantMove, out.String())
+			}
+			if strings.Contains(out.String(), filepath.Join("check", "check")) {
+				t.Errorf("output should not create check/check:\n%s", out.String())
+			}
+
+			expectedFile := filepath.Join(root, "file.txt")
+			if tt.dryRun {
+				if _, err := os.Stat(sourceFile); err != nil {
+					t.Errorf("dry run modified source file: %v", err)
+				}
+				if _, err := os.Stat(expectedFile); !os.IsNotExist(err) {
+					t.Errorf("dry run created destination file")
+				}
+				return
+			}
+			if _, err := os.Stat(expectedFile); err != nil {
+				t.Errorf("expected file to be lifted to %s: %v", expectedFile, err)
+			}
+			for _, absent := range []string{
+				filepath.Join(root, "check"),
+				filepath.Join(root, "d1"),
+			} {
+				if _, err := os.Lstat(absent); !os.IsNotExist(err) {
+					t.Errorf("expected %s to be absent", absent)
+				}
+			}
+		})
+	}
+}
+
+func TestCollapseLayers_DedupePreservesExcludedEntries(t *testing.T) {
+	tmpDir := t.TempDir()
+	root := filepath.Join(tmpDir, "root")
+	writeTestFile(t, filepath.Join(root, "x", "a", "target", "x", ".git", "config"), "gitconfig")
+
+	if err := collapseLayers(MoveArgs{
+		Root:    root,
+		Targets: map[string]bool{"target": true},
+		Dedupe:  true,
+	}); err != nil {
+		t.Fatalf("collapseLayers failed: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(root, "x", "a", "x", ".git", "config")); err != nil {
+		t.Errorf("expected excluded entry to remain inside the resolved duplicate folder: %v", err)
+	}
+	for _, absent := range []string{
+		filepath.Join(root, "x", "a", "target"),
+		filepath.Join(root, "x", "a", "target", "x"),
+	} {
+		if _, err := os.Lstat(absent); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be absent", absent)
+		}
+	}
+}
+
+func TestCollapseLayers_DedupeKeepEmptyPreservesResolvedFolder(t *testing.T) {
+	tmpDir := t.TempDir()
+	root := filepath.Join(tmpDir, "root")
+	writeTestFile(t, filepath.Join(root, "x", "a", "target", "x", "file.txt"), "data")
+
+	if err := collapseLayers(MoveArgs{
+		Root:      root,
+		Targets:   map[string]bool{"target": true},
+		Dedupe:    true,
+		KeepEmpty: true,
+	}); err != nil {
+		t.Fatalf("collapseLayers failed: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(root, "x", "a", "file.txt")); err != nil {
+		t.Errorf("expected file to be lifted: %v", err)
+	}
+	for _, want := range []string{
+		filepath.Join(root, "x", "a", "target"),
+		filepath.Join(root, "x", "a", "x"),
+	} {
+		info, err := os.Stat(want)
+		if err != nil {
+			t.Errorf("expected empty folder %s to be kept: %v", want, err)
+		} else if !info.IsDir() {
+			t.Errorf("expected %s to be a directory", want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "x", "a", "target", "x")); !os.IsNotExist(err) {
+		t.Errorf("expected source duplicate folder to be moved to its resolved destination")
+	}
+}
+
 func TestCollapseLayers_IgnoreCase(t *testing.T) {
 	t.Run("case-sensitive by default", func(t *testing.T) {
 		tmpDir := t.TempDir()

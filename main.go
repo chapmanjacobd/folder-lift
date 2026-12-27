@@ -179,12 +179,7 @@ func collapseLayersStats(args MoveArgs) (Stats, error) {
 		}
 
 		if current.logical != args.Root && isTarget {
-			var lifted []dirTask
-			if args.DryRun {
-				lifted, err = dryRunLift(current, excludes, args.IgnoreCase, out, &stats)
-			} else {
-				lifted, err = liftDirectoryContents(current, excludes, args.IgnoreCase, args.KeepEmpty, out, &stats)
-			}
+			lifted, err := liftDirectoryContents(current, args, excludes, absRoot, out, &stats)
 			if err != nil {
 				return stats, err
 			}
@@ -226,32 +221,67 @@ func collapseLayersStats(args MoveArgs) (Stats, error) {
 	return stats, nil
 }
 
-func liftDirectoryContents(current dirTask, excludes []string, ignoreCase, keepEmpty bool, out io.Writer, stats *Stats) ([]dirTask, error) {
-	parentLogical := filepath.Dir(current.logical)
-	parentPhysical := filepath.Dir(current.physical)
+func liftDirectoryContents(current dirTask, args MoveArgs, excludes []string, absRoot string, out io.Writer, stats *Stats) ([]dirTask, error) {
+	return collapseDirectory(
+		current.logical,
+		current.physical,
+		filepath.Dir(current.logical),
+		filepath.Dir(current.physical),
+		current.depth,
+		!args.KeepEmpty,
+		args,
+		excludes,
+		absRoot,
+		out,
+		stats,
+	)
+}
 
-	entries, err := os.ReadDir(current.physical)
+// collapseDirectory moves the contents of srcPhysical up into the given
+// destination parent. When dedupe is enabled, an entry whose destination would
+// duplicate an ancestor is collapsed directly into that destination parent
+// instead of first creating a duplicate folder and collapsing it afterwards.
+func collapseDirectory(srcLogical, srcPhysical, destParentLogical, destParentPhysical string, depth int, removeSelf bool, args MoveArgs, excludes []string, absRoot string, out io.Writer, stats *Stats) ([]dirTask, error) {
+	entries, err := os.ReadDir(srcPhysical)
 	if err != nil {
 		return nil, err
 	}
-	entries = symlinksFirst(entries)
+	if !args.DryRun {
+		entries = symlinksFirst(entries)
+	}
 
 	stats.LiftedFolders++
 
 	var lifted []dirTask
 	for _, entry := range entries {
 		name := entry.Name()
-		if isExcluded(name, excludes, ignoreCase) {
+		if isExcluded(name, excludes, args.IgnoreCase) {
 			continue
 		}
 
-		srcPhysical := filepath.Join(current.physical, name)
-		destLogical := filepath.Join(parentLogical, name)
-		destPhysical := filepath.Join(parentPhysical, name)
+		srcEntryLogical := filepath.Join(srcLogical, name)
+		srcEntryPhysical := filepath.Join(srcPhysical, name)
+		destLogical := filepath.Join(destParentLogical, name)
+		destPhysical := filepath.Join(destParentPhysical, name)
 
-		fmt.Fprintf(out, "%s\n--> %s\n\n", filepath.Join(current.logical, name), destLogical)
+		if args.Dedupe && entry.IsDir() && duplicatesAncestor(destLogical, absRoot, args.IgnoreCase) {
+			hasExcluded, err := hasExcludedDirectEntry(srcEntryPhysical, excludes, args.IgnoreCase)
+			if err != nil {
+				return nil, err
+			}
+			if !args.KeepEmpty && !hasExcluded {
+				nested, err := collapseDirectory(srcEntryLogical, srcEntryPhysical, destParentLogical, destParentPhysical, depth, true, args, excludes, absRoot, out, stats)
+				if err != nil {
+					return nil, err
+				}
+				lifted = append(lifted, nested...)
+				continue
+			}
+		}
 
-		if destPhysical != current.physical {
+		fmt.Fprintf(out, "%s\n--> %s\n\n", srcEntryLogical, destLogical)
+
+		if destPhysical != srcPhysical {
 			if _, err := os.Lstat(destPhysical); err == nil {
 				stats.Conflicts++
 			} else if !os.IsNotExist(err) {
@@ -259,41 +289,47 @@ func liftDirectoryContents(current dirTask, excludes []string, ignoreCase, keepE
 			}
 		}
 
-		cli := &merge.CLI{
-			Sources:        []string{srcPhysical},
-			Destination:    parentPhysical,
-			FileOverFile:   "delete-src-hash rename-dest",
-			FileOverFolder: "merge",
-			FolderOverFile: "merge",
-			Parent:         entry.IsDir(),
-		}
-		if err := merge.Run(cli); err != nil {
-			return nil, err
-		}
+		if !args.DryRun {
+			cli := &merge.CLI{
+				Sources:        []string{srcEntryPhysical},
+				Destination:    destParentPhysical,
+				FileOverFile:   "delete-src-hash rename-dest",
+				FileOverFolder: "merge",
+				FolderOverFile: "merge",
+				Parent:         entry.IsDir(),
+			}
+			if err := merge.Run(cli); err != nil {
+				return nil, err
+			}
 
-		if _, err := os.Lstat(srcPhysical); err == nil {
-			return nil, fmt.Errorf("failed to lift %s: entry still exists", srcPhysical)
-		} else if !os.IsNotExist(err) {
-			return nil, err
+			if _, err := os.Lstat(srcEntryPhysical); err == nil {
+				return nil, fmt.Errorf("failed to lift %s: entry still exists", srcEntryPhysical)
+			} else if !os.IsNotExist(err) {
+				return nil, err
+			}
 		}
 
 		stats.MovedEntries++
 		if entry.IsDir() {
+			taskPhysical := destPhysical
+			if args.DryRun {
+				taskPhysical = srcEntryPhysical
+			}
 			lifted = append(lifted, dirTask{
 				logical:  destLogical,
-				physical: destPhysical,
-				depth:    current.depth,
+				physical: taskPhysical,
+				depth:    depth,
 			})
 		}
 	}
 
-	if !keepEmpty {
-		remaining, err := os.ReadDir(current.physical)
+	if removeSelf && !args.DryRun {
+		remaining, err := os.ReadDir(srcPhysical)
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 		if len(remaining) == 0 {
-			if err := os.Remove(current.physical); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(srcPhysical); err != nil && !os.IsNotExist(err) {
 				return nil, err
 			}
 		}
@@ -302,47 +338,25 @@ func liftDirectoryContents(current dirTask, excludes []string, ignoreCase, keepE
 	return lifted, nil
 }
 
-func dryRunLift(current dirTask, excludes []string, ignoreCase bool, out io.Writer, stats *Stats) ([]dirTask, error) {
-	parentLogical := filepath.Dir(current.logical)
-	parentPhysical := filepath.Dir(current.physical)
-
-	entries, err := os.ReadDir(current.physical)
+func hasExcludedDirectEntry(path string, excludes []string, ignoreCase bool) (bool, error) {
+	entries, err := os.ReadDir(path)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-
-	stats.LiftedFolders++
-
-	var lifted []dirTask
 	for _, entry := range entries {
-		name := entry.Name()
-		if isExcluded(name, excludes, ignoreCase) {
-			continue
-		}
-
-		destLogical := filepath.Join(parentLogical, name)
-		destPhysical := filepath.Join(parentPhysical, name)
-		fmt.Fprintf(out, "%s\n--> %s\n\n", filepath.Join(current.logical, name), destLogical)
-
-		if destPhysical != current.physical {
-			if _, err := os.Lstat(destPhysical); err == nil {
-				stats.Conflicts++
-			} else if !os.IsNotExist(err) {
-				return nil, err
-			}
-		}
-
-		stats.MovedEntries++
-		if entry.IsDir() {
-			lifted = append(lifted, dirTask{
-				logical:  destLogical,
-				physical: filepath.Join(current.physical, name),
-				depth:    current.depth,
-			})
+		if isExcluded(entry.Name(), excludes, ignoreCase) {
+			return true, nil
 		}
 	}
+	return false, nil
+}
 
-	return lifted, nil
+func duplicatesAncestor(p, root string, ignoreCase bool) bool {
+	absPath, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	return hasDuplicateNameInPath(absPath, root, ignoreCase)
 }
 
 // symlinksFirst moves symlink entries to the front so relative symlinks are
