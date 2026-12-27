@@ -490,6 +490,50 @@ func TestCollapseLayers_DedupePreservesExcludedEntries(t *testing.T) {
 	}
 }
 
+func TestCollapseLayers_DedupeExistingDestinationConflictOrder(t *testing.T) {
+	tmpDir := t.TempDir()
+	root := filepath.Join(tmpDir, "root")
+	writeTestFile(t, filepath.Join(root, "x", "a", "target", "x", "file.txt"), "new")
+	writeTestFile(t, filepath.Join(root, "x", "a", "x", "file.txt"), "existing")
+
+	var out bytes.Buffer
+	stats, err := collapseLayersStats(MoveArgs{
+		Root:    root,
+		Targets: map[string]bool{"target": true},
+		Dedupe:  true,
+		Out:     &out,
+	})
+	if err != nil {
+		t.Fatalf("collapseLayersStats failed: %v", err)
+	}
+
+	// The pre-existing duplicate destination keeps the unsuffixed name; the
+	// newly lifted source entry receives the conflict suffix.
+	wantFiles := map[string]string{
+		filepath.Join(root, "x", "a", "file.txt"):   "existing",
+		filepath.Join(root, "x", "a", "file_1.txt"): "new",
+	}
+	for path, want := range wantFiles {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Errorf("expected file %s to exist: %v", path, err)
+		} else if string(got) != want {
+			t.Errorf("file %s content = %q, want %q", path, string(got), want)
+		}
+	}
+	if stats.Conflicts != 1 {
+		t.Errorf("conflicts = %d, want 1", stats.Conflicts)
+	}
+	for _, path := range []string{
+		filepath.Join(root, "x", "a", "target"),
+		filepath.Join(root, "x", "a", "x"),
+	} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be absent", path)
+		}
+	}
+}
+
 func TestCollapseLayers_DedupeKeepEmptyPreservesResolvedFolder(t *testing.T) {
 	tmpDir := t.TempDir()
 	root := filepath.Join(tmpDir, "root")
