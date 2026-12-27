@@ -534,6 +534,74 @@ func TestCollapseLayers_DedupeExistingDestinationConflictOrder(t *testing.T) {
 	}
 }
 
+func TestCollapseLayers_DedupePreservesNestedExcludedEntries(t *testing.T) {
+	tests := []struct {
+		name       string
+		setupFiles map[string]string
+		wantFiles  map[string]string
+		wantAbsent []string
+	}{
+		{
+			name: "excluded entry below non-duplicate child",
+			setupFiles: map[string]string{
+				"x/a/target/x/sub/.git/config": "gitconfig",
+				"x/a/target/x/file.txt":        "data",
+			},
+			wantFiles: map[string]string{
+				"x/a/file.txt":        "data",
+				"x/a/sub/.git/config": "gitconfig",
+			},
+			wantAbsent: []string{"x/a/target"},
+		},
+		{
+			name: "excluded entry below nested duplicate",
+			setupFiles: map[string]string{
+				"x/a/target/x/a/x/.git/config": "gitconfig",
+				"x/a/target/x/a/x/file.txt":    "data",
+			},
+			wantFiles: map[string]string{
+				"x/a/file.txt":      "data",
+				"x/a/x/.git/config": "gitconfig",
+			},
+			wantAbsent: []string{"x/a/target"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			root := filepath.Join(tmpDir, "root")
+			for path, content := range tt.setupFiles {
+				writeTestFile(t, filepath.Join(root, filepath.FromSlash(path)), content)
+			}
+
+			if err := collapseLayers(MoveArgs{
+				Root:    root,
+				Targets: map[string]bool{"target": true},
+				Dedupe:  true,
+			}); err != nil {
+				t.Fatalf("collapseLayers failed: %v", err)
+			}
+
+			for path, want := range tt.wantFiles {
+				full := filepath.Join(root, filepath.FromSlash(path))
+				got, err := os.ReadFile(full)
+				if err != nil {
+					t.Errorf("expected file %s to exist: %v", full, err)
+				} else if string(got) != want {
+					t.Errorf("file %s content = %q, want %q", full, string(got), want)
+				}
+			}
+			for _, path := range tt.wantAbsent {
+				full := filepath.Join(root, filepath.FromSlash(path))
+				if _, err := os.Lstat(full); !os.IsNotExist(err) {
+					t.Errorf("expected %s to be absent", full)
+				}
+			}
+		})
+	}
+}
+
 func TestCollapseLayers_DedupeKeepEmptyPreservesResolvedFolder(t *testing.T) {
 	tmpDir := t.TempDir()
 	root := filepath.Join(tmpDir, "root")
